@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "arrowtrails",
+  "version": "${version}",
+  "name": "Arrow Trails",
+  "description": "Shows where arrows flew, for about 10 seconds.",
+  "environment": "client",
+  "entrypoints": { "client": ["dev.arrowtrails.ArrowTrails"] },
+  "depends": { "fabricloader": ">=0.20.1", "minecraft": "~26.3", "java": ">=25", "fabric-api": "*" }
+}
