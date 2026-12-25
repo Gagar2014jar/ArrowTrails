@@ -4,15 +4,23 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.BiConsumer;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.fabricmc.fabric.api.event.player.AttackBlockCallback;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.gizmos.GizmoStyle;
+import net.minecraft.gizmos.Gizmos;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.projectile.arrow.AbstractArrow;
 import net.minecraft.world.level.ClipContext;
@@ -26,25 +34,53 @@ public class Railgun {
 	private static final double WIND_KNOCKBACK = 1.22;
 	private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("arrowtrails-shot.txt");
 
+	private static final Path SAVES = FabricLoader.getInstance().getConfigDir().resolve("arrowtrails-railguns");
+
 	private record Burst(int tick, Vec3 center, double radius) {}
+
+	private static final Path TOOL_FILE = FabricLoader.getInstance().getConfigDir().resolve("arrowtrails-tool.txt");
 
 	/** Set by the mixin; null unless a test shot is being recorded. */
 	private static Railgun recording;
 
-	private final BiConsumer<Vec3, Vec3> draw;
-	private final KeyMapping corner = key("corner", InputConstants.KEY_V);
+	private record Path3(Vec3 start, Vec3 end) {}
+
+	/** Predicted lines; they stay until K is pressed again. */
+	private final List<Path3> predicted = new ArrayList<>();
+	private ClientLevel shownIn;
+	private final KeyMapping menu = key("menu", InputConstants.KEY_M);
 	private final KeyMapping run = key("run", InputConstants.KEY_K);
-	private final KeyMapping reset = key("reset", InputConstants.KEY_J);
-	private final List<Burst> bursts = new ArrayList<>();
+	private String tool = "minecraft:stick";
+	private String status = "";
+	private boolean showArea = true;
+	/** Wind charges loaded during the test shot; 0 if unknown. */
+	private int shotCharges;
+	private int selected;
 	private BlockPos a;
 	private BlockPos b;
+	private final List<Burst> bursts = new ArrayList<>();
 	private int clock;
 	private int firstBurst = -1;
-	private boolean confirm;
 
-	public Railgun(BiConsumer<Vec3, Vec3> draw) {
-		this.draw = draw;
+	public Railgun() {
 		load();
+		try {
+			if (Files.exists(TOOL_FILE)) tool = Files.readString(TOOL_FILE).trim();
+		} catch (Exception e) {
+			System.err.println("Arrow Trails: could not load tool: " + e);
+		}
+		AttackBlockCallback.EVENT.register((player, level, hand, pos, direction) -> {
+			if (!level.isClientSide() || !isTool(player.getMainHandItem())) return InteractionResult.PASS;
+			setCorner(true, pos.immutable());
+			return InteractionResult.FAIL; // do not break the block
+		});
+		UseBlockCallback.EVENT.register((player, level, hand, hit) -> {
+			if (!level.isClientSide() || hand != InteractionHand.MAIN_HAND || !isTool(player.getMainHandItem())) {
+				return InteractionResult.PASS;
+			}
+			setCorner(false, hit.getBlockPos().immutable());
+			return InteractionResult.FAIL; // do not use the block
+		});
 	}
 
 	private static KeyMapping key(String name, int code) {
@@ -69,15 +105,24 @@ public class Railgun {
 			recording = null;
 			return;
 		}
-		while (corner.consumeClick()) selectCorner(client);
-		while (reset.consumeClick()) {
-			recording = null;
-			bursts.clear();
-			confirm = false;
-			save();
-			say(client, "Test shot forgotten.");
+		if (client.level != shownIn) {
+			shownIn = client.level;
+			predicted.clear();
 		}
-		while (run.consumeClick()) run(client);
+		while (menu.consumeClick()) client.gui.setScreen(new RailgunMenu(this));
+		while (run.consumeClick()) {
+			if (predicted.isEmpty()) predict(client);
+			else predicted.clear();
+		}
+
+		try (var ignored = client.collectPerTickGizmos()) {
+			for (Path3 p : predicted) Gizmos.line(p.start(), p.end(), 0xFFFF3030, 4.0F);
+			if (showArea) {
+				if (a != null) Gizmos.cuboid(new AABB(a).inflate(0.01), GizmoStyle.stroke(0xFFFF5555, 2.0F));
+				if (b != null) Gizmos.cuboid(new AABB(b).inflate(0.01), GizmoStyle.stroke(0xFF5555FF, 2.0F));
+				if (a != null && b != null) Gizmos.cuboid(area(), GizmoStyle.stroke(0xFFFFFFFF, 2.0F));
+			}
+		}
 
 		if (recording == this && firstBurst >= 0 && clock - firstBurst > 40) {
 			recording = null;
@@ -86,58 +131,146 @@ public class Railgun {
 		}
 	}
 
-	private void selectCorner(Minecraft client) {
-		if (!(client.hitResult instanceof BlockHitResult hit) || hit.getType() == HitResult.Type.MISS) {
-			say(client, "Look at a block first.");
-			return;
-		}
-		if (a == null || b != null) {
-			a = hit.getBlockPos();
-			b = null;
-			recording = null;
-			bursts.clear();
-			confirm = false;
-			say(client, "Corner 1 set. Look at the opposite corner and press V.");
-		} else {
-			b = hit.getBlockPos();
-			say(client, "Area set. Load the railgun and press K.");
-		}
+	private boolean isTool(ItemStack stack) {
+		return !stack.isEmpty() && BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().equals(tool);
 	}
 
-	private void run(Minecraft client) {
-		if (a == null || b == null) {
-			say(client, "Set two corners with V first.");
-			return;
-		}
-		AABB box = area().inflate(1);
+	private void setCorner(boolean first, BlockPos pos) {
+		if (pos.equals(first ? a : b)) return;
+		if (first) a = pos;
+		else b = pos;
+		recording = null;
+		bursts.clear();
+		predicted.clear();
+		save();
+		say(Minecraft.getInstance(), (first ? "Corner 1: " : "Corner 2: ") + pos.toShortString());
+	}
+
+	private List<AbstractArrow> arrowsInArea(Minecraft client) {
 		List<AbstractArrow> arrows = new ArrayList<>();
-		int charges = 0;
+		AABB box = area().inflate(1);
 		for (Entity e : client.level.entitiesForRendering()) {
-			if (!box.contains(e.position())) continue;
-			if (e instanceof AbstractArrow arrow) arrows.add(arrow);
-			else if (e.getType().toString().contains("wind_charge")) charges++;
+			if (e instanceof AbstractArrow arrow && box.contains(e.position())) arrows.add(arrow);
 		}
-		if (arrows.isEmpty()) {
-			say(client, "No arrows found in the area.");
-			return;
-		}
-		if (bursts.isEmpty()) {
-			if (!confirm) {
-				confirm = true;
-				say(client, "Found " + arrows.size() + " arrows and " + charges
-						+ " wind charges. Is this your railgun? Press K again to record a test shot.");
-			} else {
-				firstBurst = -1;
-				recording = this;
-				say(client, "Recording. Stay close and fire.");
-			}
-			return;
-		}
-		for (AbstractArrow arrow : arrows) simulate(client, arrow);
-		say(client, "Predicted " + arrows.size() + " arrows.");
+		return arrows;
 	}
 
-	private void simulate(Minecraft client, AbstractArrow arrow) {
+	private int chargesInArea(Minecraft client) {
+		int charges = 0;
+		AABB box = area().inflate(1);
+		for (Entity e : client.level.entitiesForRendering()) {
+			if (box.contains(e.position()) && e.getType().toString().contains("wind_charge")) charges++;
+		}
+		return charges;
+	}
+
+	private boolean ready(Minecraft client) {
+		if (a == null || b == null) {
+			say(client, "Select both corners with your tool first.");
+			return false;
+		}
+		if (arrowsInArea(client).isEmpty()) {
+			say(client, "No arrows found in the area.");
+			return false;
+		}
+		return true;
+	}
+
+	void record(Minecraft client) {
+		if (!ready(client)) return;
+		bursts.clear();
+		predicted.clear();
+		firstBurst = -1;
+		shotCharges = chargesInArea(client);
+		recording = this;
+		say(client, "Recording " + arrowsInArea(client).size() + " arrows and " + shotCharges
+				+ " wind charges. Stay close and fire.");
+	}
+
+	private void predict(Minecraft client) {
+		if (!ready(client)) return;
+		if (bursts.isEmpty() || recording == this) {
+			say(client, "Record a test shot or load a saved railgun in the menu (M).");
+			return;
+		}
+		List<AbstractArrow> arrows = arrowsInArea(client);
+		int charges = chargesInArea(client);
+		double strength = shotCharges > 0 && charges > 0 ? (double) charges / shotCharges : 1;
+		for (AbstractArrow arrow : arrows) simulate(client, arrow, strength);
+		say(client, "Predicted " + arrows.size() + " arrows with " + charges + " wind charges.");
+	}
+
+	void forget(Minecraft client) {
+		recording = null;
+		bursts.clear();
+		predicted.clear();
+		shotCharges = 0;
+		save();
+		say(client, "Test shot forgotten.");
+	}
+
+	void clearArea(Minecraft client) {
+		forget(client);
+		a = null;
+		b = null;
+		save();
+		say(client, "Area cleared.");
+	}
+
+	void deleteProfile(Minecraft client) {
+		try {
+			boolean gone = selected > 0 && Files.deleteIfExists(profile(selected));
+			say(client, gone ? "Deleted Railgun " + selected + "." : "Load a saved railgun first.");
+			if (gone) selected = 0;
+		} catch (Exception e) {
+			say(client, "Could not delete: " + e);
+		}
+	}
+
+	void useHeldAsTool(Minecraft client) {
+		ItemStack held = client.player.getMainHandItem();
+		if (held.isEmpty()) {
+			say(client, "Hold the item you want to use first.");
+			return;
+		}
+		tool = BuiltInRegistries.ITEM.getKey(held.getItem()).toString();
+		try {
+			Files.writeString(TOOL_FILE, tool);
+		} catch (Exception e) {
+			System.err.println("Arrow Trails: could not save tool: " + e);
+		}
+		say(client, "Selection tool: " + tool);
+	}
+
+	void toggleArea() {
+		showArea = !showArea;
+	}
+
+	boolean showsArea() {
+		return showArea;
+	}
+
+	String status() {
+		return status;
+	}
+
+	String toolLine() {
+		return "Tool: " + tool.replace("minecraft:", "") + "  (left / right click)";
+	}
+
+	String areaLine() {
+		if (a == null || b == null) return "Area: not selected";
+		return "Area: " + (Math.abs(a.getX() - b.getX()) + 1) + " x " + (Math.abs(a.getY() - b.getY()) + 1)
+				+ " x " + (Math.abs(a.getZ() - b.getZ()) + 1);
+	}
+
+	String shotLine() {
+		if (recording == this) return "Test shot: recording...";
+		if (bursts.isEmpty()) return "Test shot: none";
+		return "Test shot: " + bursts.size() + " bursts, " + shotCharges + " charges";
+	}
+
+	private void simulate(Minecraft client, AbstractArrow arrow, double strength) {
 		Vec3 pos = arrow.position();
 		Vec3 velocity = arrow.getDeltaMovement();
 		if (velocity.lengthSqr() < 0.01) velocity = Vec3.ZERO;
@@ -150,7 +283,7 @@ public class Railgun {
 				double distance = pos.distanceTo(burst.center()) / (burst.radius() * 2);
 				if (distance > 1 || blocked(client, arrow, pos, burst.center())) continue;
 				Vec3 direction = pos.add(0, arrow.getEyeHeight(), 0).subtract(burst.center()).normalize();
-				velocity = velocity.add(direction.scale((1 - distance) * WIND_KNOCKBACK));
+				velocity = velocity.add(direction.scale((1 - distance) * WIND_KNOCKBACK * strength));
 			}
 			if (velocity.lengthSqr() < 0.0001) {
 				if (t >= last) return;
@@ -160,10 +293,10 @@ public class Railgun {
 			BlockHitResult hit = client.level.clip(new ClipContext(pos, next,
 					ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, arrow));
 			if (hit.getType() != HitResult.Type.MISS) {
-				draw.accept(pos, hit.getLocation());
+				predicted.add(new Path3(pos, hit.getLocation()));
 				return;
 			}
-			draw.accept(pos, next);
+			predicted.add(new Path3(pos, next));
 			pos = next;
 			velocity = velocity.scale(0.99).add(0, -0.05, 0);
 		}
@@ -174,14 +307,80 @@ public class Railgun {
 				ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, arrow)).getType() != HitResult.Type.MISS;
 	}
 
-	private static void say(Minecraft client, String text) {
+	private BlockPos origin() {
+		return new BlockPos(Math.min(a.getX(), b.getX()), Math.min(a.getY(), b.getY()), Math.min(a.getZ(), b.getZ()));
+	}
+
+	/** Saves the test shot relative to the area, so it works on a copy elsewhere. */
+	void saveProfile(Minecraft client) {
+		if (a == null || b == null || bursts.isEmpty() || recording == this) {
+			say(client, "Record a test shot first.");
+			return;
+		}
+		BlockPos o = origin();
+		List<String> out = new ArrayList<>();
+		out.add(Integer.toString(shotCharges));
+		for (Burst s : bursts) {
+			out.add(s.tick() + " " + (s.center().x - o.getX()) + " " + (s.center().y - o.getY()) + " "
+					+ (s.center().z - o.getZ()) + " " + s.radius());
+		}
+		try {
+			Files.createDirectories(SAVES);
+			int n = 1;
+			while (Files.exists(profile(n))) n++;
+			Files.write(profile(n), out);
+			selected = n;
+			say(client, "Saved as Railgun " + n + ".");
+		} catch (Exception e) {
+			say(client, "Could not save: " + e);
+		}
+	}
+
+	void loadNextProfile(Minecraft client) {
+		if (a == null || b == null) {
+			say(client, "Select the railgun's area first.");
+			return;
+		}
+		int n = selected + 1;
+		if (!Files.exists(profile(n))) n = 1;
+		if (!Files.exists(profile(n))) {
+			say(client, "No saved railguns. Save one after a test shot.");
+			return;
+		}
+		try {
+			List<String> in = Files.readAllLines(profile(n));
+			BlockPos o = origin();
+			recording = null;
+			bursts.clear();
+			shotCharges = Integer.parseInt(in.get(0));
+			for (String line : in.subList(1, in.size())) {
+				String[] p = line.split(" ");
+				bursts.add(new Burst(Integer.parseInt(p[0]), new Vec3(o.getX() + Double.parseDouble(p[1]),
+						o.getY() + Double.parseDouble(p[2]), o.getZ() + Double.parseDouble(p[3])),
+						Double.parseDouble(p[4])));
+			}
+			selected = n;
+			save();
+			say(client, "Using Railgun " + n + ". Press K to predict.");
+		} catch (Exception e) {
+			say(client, "Could not load Railgun " + n + ": " + e);
+		}
+	}
+
+	private static Path profile(int n) {
+		return SAVES.resolve("railgun" + n + ".txt");
+	}
+
+	private void say(Minecraft client, String text) {
+		status = text;
+		if (client.player == null) return;
 		client.player.sendSystemMessage(Component.literal("[Railgun] " + text));
 	}
 
 	private void save() {
 		List<String> out = new ArrayList<>();
 		if (a != null && b != null) {
-			out.add(a.getX() + " " + a.getY() + " " + a.getZ() + " " + b.getX() + " " + b.getY() + " " + b.getZ());
+			out.add(a.getX() + " " + a.getY() + " " + a.getZ() + " " + b.getX() + " " + b.getY() + " " + b.getZ() + " " + shotCharges);
 			for (Burst s : bursts) {
 				out.add(s.tick() + " " + s.center().x + " " + s.center().y + " " + s.center().z + " " + s.radius());
 			}
@@ -201,6 +400,7 @@ public class Railgun {
 			String[] c = in.get(0).split(" ");
 			a = new BlockPos(Integer.parseInt(c[0]), Integer.parseInt(c[1]), Integer.parseInt(c[2]));
 			b = new BlockPos(Integer.parseInt(c[3]), Integer.parseInt(c[4]), Integer.parseInt(c[5]));
+			if (c.length > 6) shotCharges = Integer.parseInt(c[6]);
 			for (String line : in.subList(1, in.size())) {
 				String[] p = line.split(" ");
 				bursts.add(new Burst(Integer.parseInt(p[0]), new Vec3(Double.parseDouble(p[1]),
