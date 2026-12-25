@@ -20,7 +20,7 @@ public class ArrowTrailsClient implements ClientModInitializer {
 	private record Line(Vec3 start, Vec3 end, long expires) {}
 
 	private final ArrayDeque<Line> lines = new ArrayDeque<>();
-	private final Railgun railgun = new Railgun((start, end) -> lines.add(new Line(start, end, now + LIFETIME)));
+	private final Railgun railgun = new Railgun((start, end) -> lines.add(new Line(start, end, this.now + LIFETIME)));
 	private ClientLevel current;
 	private long now;
 
