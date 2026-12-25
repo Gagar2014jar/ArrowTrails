@@ -9,7 +9,13 @@ jobs:
         with:
           distribution: temurin
           java-version: 25
-      - run: bash gradlew build
+      - run: |
+          set -o pipefail
+          bash gradlew build 2>&1 | tee build.log || {
+            grep -A3 -E "error:|went wrong" build.log | head -40 | awk '{printf "%s%%0A", $0}' | sed 's/^/::error::/'
+            echo
+            exit 1
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: arrowtrails
