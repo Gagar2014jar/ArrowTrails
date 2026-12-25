@@ -7,8 +7,11 @@ import net.minecraft.network.chat.Component;
 
 public class RailgunMenu extends Screen {
 	private static final int W = 300;
-	private static final int H = 216;
+	private static final int H = 224;
 	private static final int ACCENT = 0xFFFF4040;
+	private static final int DONE = 0xFF55FF55;
+	private static final int TODO = 0xFFFFFFFF;
+	private static final int HINT = 0xFFAAAAAA;
 
 	private final Railgun railgun;
 	private int left;
@@ -24,28 +27,26 @@ public class RailgunMenu extends Screen {
 		left = (width - W) / 2;
 		top = (height - H) / 2;
 
-		button(0, 0, "Record test shot", () -> {
+		button(0, 46, "Use held item as tool", () -> railgun.useHeldAsTool(minecraft));
+		button(1, 46, "Clear area", () -> railgun.clearArea(minecraft));
+		button(0, 100, "Record test shot", () -> {
 			railgun.record(minecraft);
 			onClose();
 		});
-		button(1, 0, "Forget test shot", () -> railgun.forget(minecraft));
-		button(0, 1, "Save railgun", () -> railgun.saveProfile(minecraft));
-		button(1, 1, "Load next saved", () -> railgun.loadNextProfile(minecraft));
-		button(0, 2, "Delete loaded save", () -> railgun.deleteProfile(minecraft));
-		button(1, 2, "Clear area", () -> railgun.clearArea(minecraft));
-		button(0, 3, "Use held item as tool", () -> railgun.useHeldAsTool(minecraft));
-		button(1, 3, railgun.showsArea() ? "Area box: shown" : "Area box: hidden", () -> {
+		button(1, 100, "Forget test shot", () -> railgun.forget(minecraft));
+		button(0, 154, "Saved railguns...", () -> minecraft.gui.setScreen(new SavedScreen(railgun)));
+		button(1, 154, railgun.showsArea() ? "Hide area box" : "Show area box", () -> {
 			railgun.toggleArea();
 			rebuildWidgets();
 		});
 
-		addRenderableWidget(Button.builder(Component.literal("Done"), b -> onClose())
-				.pos(left + W / 2 - 50, top + H - 26).size(100, 20).build());
+		button(0, H - 26, "Damage calculator...", () -> minecraft.gui.setScreen(new CalculatorScreen(railgun)));
+		button(1, H - 26, "Done", this::onClose);
 	}
 
-	private void button(int column, int row, String text, Runnable action) {
+	private void button(int column, int y, String text, Runnable action) {
 		addRenderableWidget(Button.builder(Component.literal(text), b -> action.run())
-				.pos(left + 8 + column * 144, top + 72 + row * 24).size(140, 20).build());
+				.pos(left + 8 + column * 144, top + y).size(140, 20).build());
 	}
 
 	@Override
@@ -53,15 +54,27 @@ public class RailgunMenu extends Screen {
 		graphics.fill(left - 1, top - 1, left + W + 1, top + H + 1, ACCENT);
 		graphics.fill(left, top, left + W, top + H, 0xF0101014);
 		graphics.fill(left, top, left + W, top + 18, 0xFF24242C);
+		graphics.centeredText(font, "Railgun Predictor", left + W / 2, top + 5, ACCENT);
 
-		int middle = left + W / 2;
-		graphics.centeredText(font, "Railgun Predictor", middle, top + 5, ACCENT);
-		graphics.centeredText(font, railgun.areaLine(), middle, top + 24, 0xFFFFFFFF);
-		graphics.centeredText(font, railgun.shotLine(), middle, top + 36, 0xFFFFFFFF);
-		graphics.centeredText(font, railgun.toolLine(), middle, top + 48, 0xFFAAAAAA);
-		graphics.centeredText(font, font.plainSubstrByWidth(railgun.status(), W - 12), middle, top + 60, 0xFFFFDD55);
+		step(graphics, 22, "1. " + railgun.areaLine(), "Hold your tool: left-click and right-click two corners",
+				railgun.hasArea());
+		step(graphics, 76, "2. " + railgun.shotLine(), "Load the cannon, record, then fire once",
+				railgun.hasShot());
+		String using = railgun.loadedName().isEmpty() ? "" : "  (using " + railgun.loadedName() + ")";
+		step(graphics, 130, "3. Predict" + using, "Press " + railgun.runKeyName() + " in game to show or hide lines",
+				railgun.hasArea() && railgun.hasShot());
 
+		line(graphics, railgun.status(), 184, 0xFFFFDD55);
 		super.extractRenderState(graphics, mouseX, mouseY, delta);
+	}
+
+	private void step(GuiGraphicsExtractor graphics, int y, String title, String hint, boolean done) {
+		line(graphics, title, y, done ? DONE : TODO);
+		line(graphics, hint, y + 11, HINT);
+	}
+
+	private void line(GuiGraphicsExtractor graphics, String text, int y, int color) {
+		graphics.centeredText(font, font.plainSubstrByWidth(text, W - 12), left + W / 2, top + y, color);
 	}
 
 	@Override

@@ -55,7 +55,8 @@ public class Railgun {
 	private boolean showArea = true;
 	/** Wind charges loaded during the test shot; 0 if unknown. */
 	private int shotCharges;
-	private int selected;
+	/** Name of the saved railgun in use, or empty. */
+	private String loaded = "";
 	private BlockPos a;
 	private BlockPos b;
 	private final List<Burst> bursts = new ArrayList<>();
@@ -137,6 +138,7 @@ public class Railgun {
 
 	private void setCorner(boolean first, BlockPos pos) {
 		if (pos.equals(first ? a : b)) return;
+		loaded = "";
 		if (first) a = pos;
 		else b = pos;
 		recording = null;
@@ -181,6 +183,7 @@ public class Railgun {
 		bursts.clear();
 		predicted.clear();
 		firstBurst = -1;
+		loaded = "";
 		shotCharges = chargesInArea(client);
 		recording = this;
 		say(client, "Recording " + arrowsInArea(client).size() + " arrows and " + shotCharges
@@ -205,6 +208,7 @@ public class Railgun {
 		bursts.clear();
 		predicted.clear();
 		shotCharges = 0;
+		loaded = "";
 		save();
 		say(client, "Test shot forgotten.");
 	}
@@ -215,16 +219,6 @@ public class Railgun {
 		b = null;
 		save();
 		say(client, "Area cleared.");
-	}
-
-	void deleteProfile(Minecraft client) {
-		try {
-			boolean gone = selected > 0 && Files.deleteIfExists(profile(selected));
-			say(client, gone ? "Deleted Railgun " + selected + "." : "Load a saved railgun first.");
-			if (gone) selected = 0;
-		} catch (Exception e) {
-			say(client, "Could not delete: " + e);
-		}
 	}
 
 	void useHeldAsTool(Minecraft client) {
@@ -283,7 +277,7 @@ public class Railgun {
 				double distance = pos.distanceTo(burst.center()) / (burst.radius() * 2);
 				if (distance > 1 || blocked(client, arrow, pos, burst.center())) continue;
 				Vec3 direction = pos.add(0, arrow.getEyeHeight(), 0).subtract(burst.center()).normalize();
-				velocity = velocity.add(direction.scale((1 - distance) * WIND_KNOCKBACK * strength));
+				velocity = velocity.add(direction.scale((1 - distance) * (burst.radius() < 2 ? WIND_KNOCKBACK : 1.0) * strength));
 			}
 			if (velocity.lengthSqr() < 0.0001) {
 				if (t >= last) return;
@@ -311,10 +305,43 @@ public class Railgun {
 		return new BlockPos(Math.min(a.getX(), b.getX()), Math.min(a.getY(), b.getY()), Math.min(a.getZ(), b.getZ()));
 	}
 
+	List<String> savedNames() {
+		List<String> names = new ArrayList<>();
+		try {
+			if (!Files.isDirectory(SAVES)) return names;
+			try (var files = Files.list(SAVES)) {
+				files.map(f -> f.getFileName().toString())
+						.filter(f -> f.endsWith(".txt"))
+						.forEach(f -> names.add(f.substring(0, f.length() - 4)));
+			}
+		} catch (Exception e) {
+			System.err.println("Arrow Trails: could not list saves: " + e);
+		}
+		names.sort(String.CASE_INSENSITIVE_ORDER);
+		return names;
+	}
+
+	private static String clean(String name) {
+		return name.replaceAll("[^\\p{L}\\p{N} _-]", "").trim();
+	}
+
+	private static Path profile(String name) {
+		return SAVES.resolve(name + ".txt");
+	}
+
 	/** Saves the test shot relative to the area, so it works on a copy elsewhere. */
-	void saveProfile(Minecraft client) {
+	void saveProfile(Minecraft client, String typed) {
 		if (a == null || b == null || bursts.isEmpty() || recording == this) {
 			say(client, "Record a test shot first.");
+			return;
+		}
+		String name = clean(typed);
+		if (name.isEmpty()) {
+			say(client, "Type a name first.");
+			return;
+		}
+		if (Files.exists(profile(name))) {
+			say(client, "That name is already used.");
 			return;
 		}
 		BlockPos o = origin();
@@ -326,49 +353,121 @@ public class Railgun {
 		}
 		try {
 			Files.createDirectories(SAVES);
-			int n = 1;
-			while (Files.exists(profile(n))) n++;
-			Files.write(profile(n), out);
-			selected = n;
-			say(client, "Saved as Railgun " + n + ".");
+			Files.write(profile(name), out);
+			loaded = name;
+			say(client, "Saved " + name + ".");
 		} catch (Exception e) {
 			say(client, "Could not save: " + e);
 		}
 	}
 
-	void loadNextProfile(Minecraft client) {
+	void loadProfile(Minecraft client, String name) {
 		if (a == null || b == null) {
 			say(client, "Select the railgun's area first.");
 			return;
 		}
-		int n = selected + 1;
-		if (!Files.exists(profile(n))) n = 1;
-		if (!Files.exists(profile(n))) {
-			say(client, "No saved railguns. Save one after a test shot.");
-			return;
-		}
 		try {
-			List<String> in = Files.readAllLines(profile(n));
+			List<String> in = Files.readAllLines(profile(name));
 			BlockPos o = origin();
-			recording = null;
-			bursts.clear();
-			shotCharges = Integer.parseInt(in.get(0));
+			List<Burst> read = new ArrayList<>();
 			for (String line : in.subList(1, in.size())) {
 				String[] p = line.split(" ");
-				bursts.add(new Burst(Integer.parseInt(p[0]), new Vec3(o.getX() + Double.parseDouble(p[1]),
+				read.add(new Burst(Integer.parseInt(p[0]), new Vec3(o.getX() + Double.parseDouble(p[1]),
 						o.getY() + Double.parseDouble(p[2]), o.getZ() + Double.parseDouble(p[3])),
 						Double.parseDouble(p[4])));
 			}
-			selected = n;
+			shotCharges = Integer.parseInt(in.get(0));
+			recording = null;
+			predicted.clear();
+			bursts.clear();
+			bursts.addAll(read);
+			loaded = name;
 			save();
-			say(client, "Using Railgun " + n + ". Press K to predict.");
+			say(client, "Loaded " + name + ".");
 		} catch (Exception e) {
-			say(client, "Could not load Railgun " + n + ": " + e);
+			say(client, "Could not load " + name + ": " + e);
 		}
 	}
 
-	private static Path profile(int n) {
-		return SAVES.resolve("railgun" + n + ".txt");
+	void renameProfile(Minecraft client, String old, String typed) {
+		String name = clean(typed);
+		if (name.isEmpty()) {
+			say(client, "Type the new name in the box first.");
+			return;
+		}
+		try {
+			Files.move(profile(old), profile(name));
+			if (loaded.equals(old)) loaded = name;
+			say(client, "Renamed to " + name + ".");
+		} catch (Exception e) {
+			say(client, "Could not rename. Is the name already used?");
+		}
+	}
+
+	void deleteProfile(Minecraft client, String name) {
+		try {
+			Files.delete(profile(name));
+			if (loaded.equals(name)) loaded = "";
+			say(client, "Deleted " + name + ".");
+		} catch (Exception e) {
+			say(client, "Could not delete: " + e);
+		}
+	}
+
+	/** Fastest arrow right after the recorded bursts, or -1 if it cannot be worked out. */
+	double launchSpeed(Minecraft client) {
+		if (!hasArea() || !hasShot()) return -1;
+		int last = 0;
+		for (Burst burst : bursts) last = Math.max(last, burst.tick());
+		double best = -1;
+		for (AbstractArrow arrow : arrowsInArea(client)) {
+			Vec3 pos = arrow.position();
+			Vec3 velocity = Vec3.ZERO;
+			for (int t = 0; t <= last; t++) {
+				for (Burst burst : bursts) {
+					if (burst.tick() != t) continue;
+					double distance = pos.distanceTo(burst.center()) / (burst.radius() * 2);
+					if (distance > 1) continue;
+					Vec3 direction = pos.add(0, arrow.getEyeHeight(), 0).subtract(burst.center()).normalize();
+					velocity = velocity.add(direction.scale((1 - distance) * (burst.radius() < 2 ? WIND_KNOCKBACK : 1.0)));
+				}
+				if (t == last) break;
+				pos = pos.add(velocity);
+				velocity = velocity.scale(0.99).add(0, -0.05, 0);
+			}
+			best = Math.max(best, velocity.length());
+		}
+		return best;
+	}
+
+	int shotCharges() {
+		return shotCharges;
+	}
+
+	void setShotCharges(int count) {
+		shotCharges = count;
+		save();
+	}
+
+	String type() {
+		if (bursts.isEmpty()) return "unknown";
+		return bursts.get(0).radius() < 2 ? "wind charges" : "TNT / carts";
+	}
+
+	boolean hasArea() {
+		return a != null && b != null;
+	}
+
+	boolean hasShot() {
+		return !bursts.isEmpty() && recording != this;
+	}
+
+	String loadedName() {
+		return loaded;
+	}
+
+	String runKeyName() {
+		return run.getTranslatedKeyMessage().getString();
 	}
 
 	private void say(Minecraft client, String text) {
