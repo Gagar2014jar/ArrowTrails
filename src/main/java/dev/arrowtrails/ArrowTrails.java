@@ -1,68 +1,60 @@
 package dev.arrowtrails;
 
-import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 
-import net.fabricmc.api.ClientModInitializer;
-import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.minecraft.core.particles.DustParticleOptions;
-import net.minecraft.client.multiplayer.ClientLevel;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.projectile.arrow.AbstractArrow;
-import net.minecraft.world.phys.Vec3;
 
-public class ArrowTrails implements ClientModInitializer {
-	private static final int LIFETIME = 200;      // ticks (10 s)
-	private static final int REDRAW = 5;          // ticks between redraws
-	private static final double SPACING = 1.0;    // blocks between dots
-	private static final int MAX_POINTS = 6000;   // oldest dots are dropped first
-	private static final DustParticleOptions DOT = new DustParticleOptions(0xFF2020, 1.0F);
+public class ArrowTrails implements ModInitializer {
+	private static final int MAX_PER_TICK = 4000;
 
-	private record Point(Vec3 pos, long expires) {}
-
-	private final ArrayDeque<Point> points = new ArrayDeque<>();
-	private final Map<AbstractArrow, Integer> lastAge = new WeakHashMap<>();
-
-	private ClientLevel current;
-	private long now;
+	private final Map<ServerLevel, List<Segment>> pending = new WeakHashMap<>();
 
 	@Override
-	public void onInitializeClient() {
-		ClientTickEvents.END_LEVEL_TICK.register(this::tick);
+	public void onInitialize() {
+		PayloadTypeRegistry.clientboundPlay().register(TrailPayload.TYPE, TrailPayload.CODEC);
+
+		// catches the last stretch of arrows that vanish on impact
+		ServerEntityEvents.ENTITY_UNLOAD.register((entity, level) -> record(entity, level));
+
+		ServerTickEvents.END_LEVEL_TICK.register(level -> {
+			for (Entity entity : level.getAllEntities()) {
+				record(entity, level);
+			}
+
+			List<Segment> segments = pending.remove(level);
+			if (segments == null) return;
+
+			TrailPayload payload = new TrailPayload(segments);
+			for (ServerPlayer player : level.players()) {
+				if (ServerPlayNetworking.canSend(player, TrailPayload.TYPE)) {
+					ServerPlayNetworking.send(player, payload);
+				}
+			}
+		});
 	}
 
-	private void tick(ClientLevel level) {
-		if (level != current) { // joined a server or changed dimension
-			current = level;
-			points.clear();
-			lastAge.clear();
-		}
-		now++;
+	private void record(Entity entity, ServerLevel level) {
+		if (!(entity instanceof AbstractArrow arrow)) return;
 
-		for (Entity entity : level.entitiesForRendering()) {
-			if (!(entity instanceof AbstractArrow arrow)) continue;
-			Integer previous = lastAge.put(arrow, arrow.tickCount);
-			if (previous != null && previous == arrow.tickCount) continue; // not ticking
+		double dx = arrow.getX() - arrow.xo;
+		double dy = arrow.getY() - arrow.yo;
+		double dz = arrow.getZ() - arrow.zo;
+		if (dx * dx + dy * dy + dz * dz < 0.0025) return; // resting
 
-			Vec3 from = new Vec3(arrow.xo, arrow.yo, arrow.zo);
-			Vec3 path = arrow.position().subtract(from);
-			double length = path.length();
-			if (length < 0.05) continue; // stuck or resting
-
-			int steps = Math.min((int) Math.ceil(length / SPACING), MAX_POINTS);
-			for (int i = 0; i <= steps; i++) {
-				points.add(new Point(from.add(path.scale((double) i / steps)), now + LIFETIME));
-			}
-		}
-
-		while (!points.isEmpty() && (points.peekFirst().expires() <= now || points.size() > MAX_POINTS)) {
-			points.removeFirst();
-		}
-
-		if (now % REDRAW != 0) return;
-		for (Point p : points) {
-			level.addParticle(DOT, true, true, p.pos().x, p.pos().y, p.pos().z, 0, 0, 0);
+		List<Segment> list = pending.computeIfAbsent(level, k -> new ArrayList<>());
+		if (list.size() < MAX_PER_TICK) {
+			list.add(new Segment(arrow.xo, arrow.yo, arrow.zo, arrow.getX(), arrow.getY(), arrow.getZ()));
 		}
 	}
 }

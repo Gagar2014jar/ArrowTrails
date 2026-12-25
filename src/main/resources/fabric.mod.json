@@ -4,7 +4,8 @@
   "version": "${version}",
   "name": "Arrow Trails",
   "description": "Shows where arrows flew, for about 10 seconds.",
-  "environment": "client",
-  "entrypoints": { "client": ["dev.arrowtrails.ArrowTrails"] },
+  "environment": "*",
+  "mixins": ["arrowtrails.mixins.json"],
+  "entrypoints": { "main": ["dev.arrowtrails.ArrowTrails"], "client": ["dev.arrowtrails.ArrowTrailsClient"] },
   "depends": { "fabricloader": ">=0.20.1", "minecraft": "~26.3", "java": ">=25", "fabric-api": "*" }
 }
