@@ -54,6 +54,10 @@ public class Railgun {
 	/** Quarter turns applied to a saved railgun when it is loaded. */
 	private int turn;
 
+	/** Why arrows did or did not get pushed in the last prediction. */
+	private int pushed;
+	private int behindBlocks;
+
 	private record Burst(int tick, Vec3 center, double radius) {}
 
 	private static final Path TOOL_FILE = FabricLoader.getInstance().getConfigDir().resolve("arrowtrails-tool.txt");
@@ -224,14 +228,22 @@ public class Railgun {
 		clearShown();
 		AABB target = targetBox(client);
 		int onTarget = 0;
+		int moving = 0;
+		int blockedOnly = 0;
 		for (AbstractArrow arrow : arrows) {
+			pushed = 0;
+			behindBlocks = 0;
 			Flight flight = simulate(client, arrow, strength, target);
+			if (pushed > 0) moving++;
+			else if (behindBlocks > 0) blockedOnly++;
 			predicted.addAll(flight.path());
 			if (flight.end() != null) impacts.add(new Impact(flight.end(), flight.speed(), flight.onTarget()));
 			if (flight.onTarget()) onTarget++;
 		}
 		String hits = target == null ? "" : " " + onTarget + " hit " + targetName + ".";
 		say(client, "Predicted " + arrows.size() + " arrows with " + charges + " wind charges." + hits);
+		say(client, "Pushed: " + moving + ", blocked: " + blockedOnly + ", out of reach: "
+				+ (arrows.size() - moving - blockedOnly) + ", bursts: " + bursts.size());
 	}
 
 	private void clearShown() {
@@ -401,7 +413,12 @@ public class Railgun {
 			for (Burst burst : bursts) {
 				if (burst.tick() != t) continue;
 				double distance = pos.distanceTo(burst.center()) / (burst.radius() * 2);
-				if (distance > 1 || blocked(client, arrow, pos, burst.center())) continue;
+				if (distance > 1) continue;
+				if (blocked(client, arrow, pos, burst.center())) {
+					behindBlocks++;
+					continue;
+				}
+				pushed++;
 				Vec3 direction = pos.add(0, arrow.getEyeHeight(), 0).subtract(burst.center()).normalize();
 				velocity = velocity.add(direction.scale((1 - distance) * (burst.radius() < 2 ? WIND_KNOCKBACK : 1.0) * strength));
 			}
